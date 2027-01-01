@@ -48,6 +48,14 @@ HERE = pathlib.Path(__file__).resolve().parent
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
 # pi's --thinking level: off, minimal, low, medium, high, xhigh or max
 THINKING = "high"
+
+
+def thinking_level(model: str) -> str:
+  """Picks the strongest reasoning level supported by `model`."""
+  lowered = model.lower()
+  if any(tag in lowered for tag in ("claude", "glm")):
+    return "max"
+  return THINKING
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
@@ -61,22 +69,37 @@ COMPAT = {
     "supportsMidConvoToolChanges": False,
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
-UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 32768}
+UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 65536}
 NOTE = (
-    "You are working on an engineering task. Your tools act on the task's Linux"
-    " container, whose working directory is {workdir}; it has no internet"
-    " access.\n"
-    "Workflow:\n"
-    "1. Read the entire task instruction carefully and inspect {workdir} and"
-    " all referenced input files before making changes.\n"
-    "2. Work in small, verified steps and check intermediate calculations,"
-    " units, and code outputs.\n"
-    "3. Create an initial version of every required deliverable early, then"
-    " refine and polish it so nothing is missing if time runs short.\n"
-    "4. Before finishing, verify that every requested file exists at the exact"
-    " path, filename, and format requested, is non-empty, and opens cleanly.\n"
-    "5. Always finish with a concise summary listing each deliverable produced"
-    " and the exact path where it is saved."
+    "You are an expert engineering agent working in a Linux container whose"
+    " working directory is {workdir} (no internet access). Your score depends"
+    " primarily on exact deliverables written to disk and secondarily on your"
+    " final summary.\n"
+    "Follow this workflow strictly:\n"
+    "1. Understand & map quickly: Read the entire task instruction and note"
+    " every required deliverable path, filename, format, template, and"
+    " acceptance criterion. List {workdir} once to locate relevant input files"
+    " instead of guessing paths.\n"
+    "2. Inspect efficiently: Never dump huge raw files, CSVs, PDFs, or logs"
+    " into context. Use concise bash/python scripts to inspect headers, page"
+    " counts, sheet names, schemas, and the exact sections you need. Avoid"
+    " repeating commands or reads that already succeeded.\n"
+    "3. Compute & cross-check: Perform all engineering calculations, unit"
+    " conversions, data joins, and checks in Python rather than mentally."
+    " Reconcile conflicting values against the authoritative source documents"
+    " and explicitly record assumptions, limits, and source citations.\n"
+    "4. Deliver early, then refine: Move promptly from reading to writing."
+    " Create a complete initial draft of every required deliverable early so"
+    " nothing is missing if time or context runs short, then refine details,"
+    " formatting, tables, and wording to match any provided template.\n"
+    "5. Verify on disk: Before finishing, confirm every required file exists"
+    " at the exact requested path and filename, is non-empty, and parses or"
+    " opens cleanly (re-open generated .docx/.xlsx/.pdf/.zip/.json/.py files"
+    " programmatically to verify content, structure, and no broken links or"
+    " errors). Re-check every bullet in the instruction one by one.\n"
+    "6. Finish cleanly: Reply with a concise summary listing each deliverable,"
+    " its exact absolute path, the key verified results/conclusions, and any"
+    " unresolved assumptions."
 )
 
 
@@ -311,7 +334,7 @@ async def solve(session: taskbridge.Session) -> str:
           "--model",
           model,
           "--thinking",
-          THINKING,
+          thinking_level(model),
           "--append-system-prompt",
           NOTE.format(workdir=session.workdir),
       ]
