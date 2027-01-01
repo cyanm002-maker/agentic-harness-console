@@ -47,7 +47,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
 # pi's --thinking level: off, minimal, low, medium, high, xhigh or max
-THINKING = "max"
+THINKING = "high"
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
@@ -61,14 +61,22 @@ COMPAT = {
     "supportsMidConvoToolChanges": False,
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
-UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
+UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 32768}
 NOTE = (
     "You are working on an engineering task. Your tools act on the task's Linux"
     " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    " access.\n"
+    "Workflow:\n"
+    "1. Read the entire task instruction carefully and inspect {workdir} and"
+    " all referenced input files before making changes.\n"
+    "2. Work in small, verified steps and check intermediate calculations,"
+    " units, and code outputs.\n"
+    "3. Create an initial version of every required deliverable early, then"
+    " refine and polish it so nothing is missing if time runs short.\n"
+    "4. Before finishing, verify that every requested file exists at the exact"
+    " path, filename, and format requested, is non-empty, and opens cleanly.\n"
+    "5. Always finish with a concise summary listing each deliverable produced"
+    " and the exact path where it is saved."
 )
 
 
@@ -171,6 +179,22 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.files_changed: list[str] = []
+    self.last_error: str | None = None
+
+  def summary(self) -> str:
+    """Builds a fallback summary when Pi stops without a final text reply."""
+    parts = []
+    if self.files_changed:
+      parts.append(
+          "Files written or edited:\n"
+          + "\n".join(f"- {path}" for path in self.files_changed)
+      )
+    else:
+      parts.append("No files were written or edited via file tools.")
+    if self.last_error:
+      parts.append(f"Last model error: {self.last_error}")
+    return "\n".join(parts)
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -189,8 +213,9 @@ class Run:
       if text.strip():
         self.session.final_message = text.strip()
       if message.get("stopReason") == "error":
+        self.last_error = str(message.get("errorMessage") or "model error")
         await self.session.log(
-            f"pi: model error: {message.get('errorMessage')}"
+            f"pi: model error: {self.last_error}"
         )
       # input_tokens counts cached prompt tokens too
       u = message.get("usage") or {}
@@ -203,8 +228,14 @@ class Run:
           cache_read_tokens=u.get("cacheRead", 0),
       )
     elif kind == "tool_execution_start":
+      tool_name = event.get("toolName")
+      args = event.get("args")
+      if tool_name in ("write", "edit") and isinstance(args, dict):
+        file_path = args.get("path") or args.get("file_path")
+        if isinstance(file_path, str) and file_path not in self.files_changed:
+          self.files_changed.append(file_path)
       await self.session.log(
-          f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
+          f"pi: {tool_name} {json.dumps(args)[:300]}"
       )
     elif kind in ("auto_retry_start", "compaction_start"):
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
@@ -300,4 +331,4 @@ async def solve(session: taskbridge.Session) -> str:
         f"pi exited with {done.code} before the model answered:"
         f" {done.stderr[-2000:]}"
     )
-  return session.final_message or "(pi stopped without a final message)"
+  return session.final_message or run.summary()
