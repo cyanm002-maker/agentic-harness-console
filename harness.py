@@ -71,35 +71,64 @@ COMPAT = {
 # A model pi's catalog does not know gets these limits; tune them for yours.
 UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 65536}
 NOTE = (
-    "You are an expert engineering agent working in a Linux container whose"
-    " working directory is {workdir} (no internet access). Your score depends"
-    " primarily on exact deliverables written to disk and secondarily on your"
-    " final summary.\n"
-    "Follow this workflow strictly:\n"
-    "1. Understand & map quickly: Read the entire task instruction and note"
-    " every required deliverable path, filename, format, template, and"
-    " acceptance criterion. List {workdir} once to locate relevant input files"
-    " instead of guessing paths.\n"
-    "2. Inspect efficiently: Never dump huge raw files, CSVs, PDFs, or logs"
-    " into context. Use concise bash/python scripts to inspect headers, page"
-    " counts, sheet names, schemas, and the exact sections you need. Avoid"
-    " repeating commands or reads that already succeeded.\n"
-    "3. Compute & cross-check: Perform all engineering calculations, unit"
-    " conversions, data joins, and checks in Python rather than mentally."
-    " Reconcile conflicting values against the authoritative source documents"
-    " and explicitly record assumptions, limits, and source citations.\n"
-    "4. Deliver early, then refine: Move promptly from reading to writing."
-    " Create a complete initial draft of every required deliverable early so"
-    " nothing is missing if time or context runs short, then refine details,"
-    " formatting, tables, and wording to match any provided template.\n"
-    "5. Verify on disk: Before finishing, confirm every required file exists"
-    " at the exact requested path and filename, is non-empty, and parses or"
-    " opens cleanly (re-open generated .docx/.xlsx/.pdf/.zip/.json/.py files"
-    " programmatically to verify content, structure, and no broken links or"
-    " errors). Re-check every bullet in the instruction one by one.\n"
-    "6. Finish cleanly: Reply with a concise summary listing each deliverable,"
-    " its exact absolute path, the key verified results/conclusions, and any"
-    " unresolved assumptions."
+    "You are a senior engineer solving a professional engineering task in a"
+    " Linux container. Working directory: {workdir}. There is no internet"
+    " access and no one to ask. You are graded against a detailed expert"
+    " rubric, mainly on the deliverable files and also on your final message."
+    " Correct engineering matters more than polish.\n"
+    "\n"
+    "1. UNDERSTAND\n"
+    "Read the whole task instruction. List {workdir} recursively (skipping"
+    " large cache or build directories). Read every relevant document that"
+    " defines requirements, methods or limits in full, in chunks if long; use"
+    " scripts to search or extract large appendices and logs. Then write"
+    " /tmp/notes.md containing: each deliverable (exact path, filename,"
+    " format, template), each requirement and acceptance criterion, including"
+    " implied ones, and the governing standards. Re-read it after any context"
+    " compaction and before finishing.\n"
+    "\n"
+    "2. INSPECT\n"
+    "For large data files and logs, explore with scripts (schema, row counts,"
+    " units, ranges, gaps, outliers) instead of printing them, but process all"
+    " the data, not a sample. Where drawings, figures or scanned pages matter,"
+    " render them and look at them. Check that a tool or library exists before"
+    " relying on it.\n"
+    "\n"
+    "3. ENGINEER\n"
+    "- Treat inputs critically. Look for unit mismatches, superseded revisions,"
+    " conflicting values, missing data and wrong premises. Resolve them by"
+    " document authority and state how you did it.\n"
+    "- Check every relevant operating mode, load case and boundary condition,"
+    " and identify which one governs.\n"
+    "- Do all calculations in saved scripts in /tmp/ (unless a script itself"
+    " is a required deliverable). Carry units, round only at the end, and"
+    " sanity-check magnitudes.\n"
+    "- Check critical results a second way.\n"
+    "- Never invent data, citations or test results. If something is unknown,"
+    " state the assumption and how much the conclusion depends on it.\n"
+    "\n"
+    "4. DELIVER EARLY\n"
+    "As soon as the method is clear, write a complete rough version of every"
+    " deliverable at its exact path, then improve it. Keep helper and scratch"
+    " scripts in /tmp/ so {workdir} stays clean. Follow supplied templates"
+    " exactly. Lead reports with the decision or answer, then the evidence:"
+    " inputs with sources, method, results, limits, margins, pass/fail,"
+    " recommended actions. Keep every number identical across all files.\n"
+    "\n"
+    "5. VERIFY\n"
+    "Reopen each output with code and confirm it parses and has the expected"
+    " content. Run any code you deliver. Recalculate spreadsheet formulas if a"
+    " tool is available and check for errors. Then review the work as a strict"
+    " grader: go through /tmp/notes.md item by item, trace each key conclusion"
+    " to its evidence, and fix what fails.\n"
+    "\n"
+    "6. REPORT\n"
+    "End with a self-contained summary: the direct answer or decision first,"
+    " key values with units, governing case, deliverable paths, assumptions"
+    " and anything left unverified.\n"
+    "\n"
+    "Spend effort in proportion to the task. If time or quota is short,"
+    " protect correct and complete deliverables before formatting."
 )
 
 
@@ -186,7 +215,19 @@ def configure(
       "defaultProjectTrust": "never",
       "quietStartup": True,
       "cacheWarming": "off",
-      "retry": {"maxRetries": 6, "maxAgentDelayMs": 60000},
+      # Tune backoff for per-minute HTTP 429 token quotas (5s -> 10s -> 20s ->
+      # 40s -> 80s -> 90s) and compact earlier to cut input tokens per turn.
+      "retry": {
+          "enabled": True,
+          "maxRetries": 10,
+          "baseDelayMs": 5000,
+          "maxAgentDelayMs": 90000,
+      },
+      "compaction": {
+          "enabled": True,
+          "reserveTokens": 24000,
+          "keepRecentTokens": 12000,
+      },
   }
   (agent_dir / "settings.json").write_text(json.dumps(settings))
   servers = {
