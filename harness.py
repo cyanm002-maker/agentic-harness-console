@@ -47,7 +47,15 @@ HERE = pathlib.Path(__file__).resolve().parent
 # npm ci, from package-lock.json
 PI = shutil.which("pi") or str(HERE / "node_modules" / ".bin" / "pi")
 # pi's --thinking level: off, minimal, low, medium, high, xhigh or max
-THINKING = "max"
+THINKING = "high"
+
+
+def thinking_level(model: str) -> str:
+  """Picks the strongest reasoning level supported by `model`."""
+  lowered = model.lower()
+  if any(tag in lowered for tag in ("claude", "glm")):
+    return "max"
+  return THINKING
 # stop pi this long before the deadline (less on short tasks) so its answer
 # arrives
 STOP_BEFORE_SEC = 90
@@ -61,14 +69,66 @@ COMPAT = {
     "supportsMidConvoToolChanges": False,
 }
 # A model pi's catalog does not know gets these limits; tune them for yours.
-UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 16384}
+UNKNOWN_MODEL = {"input": ["text"], "contextWindow": 128000, "maxTokens": 65536}
 NOTE = (
-    "You are working on an engineering task. Your tools act on the task's Linux"
-    " container, whose working directory is {workdir}; it has no internet"
-    " access. Read the whole instruction and the files it points to, put every"
-    " deliverable exactly where and in the format the instruction asks, and"
-    " check what you wrote. When you are done, reply with a short summary of"
-    " what you delivered and where."
+    "You are a senior engineer solving a professional engineering task in a"
+    " Linux container. Working directory: {workdir}. There is no internet"
+    " access and no one to ask. You are graded against a detailed expert"
+    " rubric, mainly on the deliverable files and also on your final message."
+    " Correct engineering matters more than polish.\n"
+    "\n"
+    "1. UNDERSTAND\n"
+    "Read the whole task instruction. List {workdir} recursively (skipping"
+    " large cache or build directories). Read every relevant document that"
+    " defines requirements, methods or limits in full, in chunks if long; use"
+    " scripts to search or extract large appendices and logs. Then write"
+    " /tmp/notes.md containing: each deliverable (exact path, filename,"
+    " format, template), each requirement and acceptance criterion, including"
+    " implied ones, and the governing standards. Re-read it after any context"
+    " compaction and before finishing.\n"
+    "\n"
+    "2. INSPECT\n"
+    "For large data files and logs, explore with scripts (schema, row counts,"
+    " units, ranges, gaps, outliers) instead of printing them, but process all"
+    " the data, not a sample. Where drawings, figures or scanned pages matter,"
+    " render them and look at them. Check that a tool or library exists before"
+    " relying on it.\n"
+    "\n"
+    "3. ENGINEER\n"
+    "- Treat inputs critically. Look for unit mismatches, superseded revisions,"
+    " conflicting values, missing data and wrong premises. Resolve them by"
+    " document authority and state how you did it.\n"
+    "- Check every relevant operating mode, load case and boundary condition,"
+    " and identify which one governs.\n"
+    "- Do all calculations in saved scripts in /tmp/ (unless a script itself"
+    " is a required deliverable). Carry units, round only at the end, and"
+    " sanity-check magnitudes.\n"
+    "- Check critical results a second way.\n"
+    "- Never invent data, citations or test results. If something is unknown,"
+    " state the assumption and how much the conclusion depends on it.\n"
+    "\n"
+    "4. DELIVER EARLY\n"
+    "As soon as the method is clear, write a complete rough version of every"
+    " deliverable at its exact path, then improve it. Keep helper and scratch"
+    " scripts in /tmp/ so {workdir} stays clean. Follow supplied templates"
+    " exactly. Lead reports with the decision or answer, then the evidence:"
+    " inputs with sources, method, results, limits, margins, pass/fail,"
+    " recommended actions. Keep every number identical across all files.\n"
+    "\n"
+    "5. VERIFY\n"
+    "Reopen each output with code and confirm it parses and has the expected"
+    " content. Run any code you deliver. Recalculate spreadsheet formulas if a"
+    " tool is available and check for errors. Then review the work as a strict"
+    " grader: go through /tmp/notes.md item by item, trace each key conclusion"
+    " to its evidence, and fix what fails.\n"
+    "\n"
+    "6. REPORT\n"
+    "End with a self-contained summary: the direct answer or decision first,"
+    " key values with units, governing case, deliverable paths, assumptions"
+    " and anything left unverified.\n"
+    "\n"
+    "Spend effort in proportion to the task. If time or quota is short,"
+    " protect correct and complete deliverables before formatting."
 )
 
 
@@ -155,7 +215,19 @@ def configure(
       "defaultProjectTrust": "never",
       "quietStartup": True,
       "cacheWarming": "off",
-      "retry": {"maxRetries": 6, "maxAgentDelayMs": 60000},
+      # Tune backoff for per-minute HTTP 429 token quotas (5s -> 10s -> 20s ->
+      # 40s -> 80s -> 90s) and compact earlier to cut input tokens per turn.
+      "retry": {
+          "enabled": True,
+          "maxRetries": 10,
+          "baseDelayMs": 5000,
+          "maxAgentDelayMs": 90000,
+      },
+      "compaction": {
+          "enabled": True,
+          "reserveTokens": 24000,
+          "keepRecentTokens": 12000,
+      },
   }
   (agent_dir / "settings.json").write_text(json.dumps(settings))
   servers = {
@@ -171,6 +243,22 @@ class Run:
 
   def __init__(self, session: taskbridge.Session, model: str):
     self.session, self.model, self.replies = session, model, 0
+    self.files_changed: list[str] = []
+    self.last_error: str | None = None
+
+  def summary(self) -> str:
+    """Builds a fallback summary when Pi stops without a final text reply."""
+    parts = []
+    if self.files_changed:
+      parts.append(
+          "Files written or edited:\n"
+          + "\n".join(f"- {path}" for path in self.files_changed)
+      )
+    else:
+      parts.append("No files were written or edited via file tools.")
+    if self.last_error:
+      parts.append(f"Last model error: {self.last_error}")
+    return "\n".join(parts)
 
   async def on_event(self, event: dict[str, Any]) -> None:
     """Processes a parsed JSON event from Pi, updating final message and usage.
@@ -189,8 +277,9 @@ class Run:
       if text.strip():
         self.session.final_message = text.strip()
       if message.get("stopReason") == "error":
+        self.last_error = str(message.get("errorMessage") or "model error")
         await self.session.log(
-            f"pi: model error: {message.get('errorMessage')}"
+            f"pi: model error: {self.last_error}"
         )
       # input_tokens counts cached prompt tokens too
       u = message.get("usage") or {}
@@ -203,8 +292,14 @@ class Run:
           cache_read_tokens=u.get("cacheRead", 0),
       )
     elif kind == "tool_execution_start":
+      tool_name = event.get("toolName")
+      args = event.get("args")
+      if tool_name in ("write", "edit") and isinstance(args, dict):
+        file_path = args.get("path") or args.get("file_path")
+        if isinstance(file_path, str) and file_path not in self.files_changed:
+          self.files_changed.append(file_path)
       await self.session.log(
-          f"pi: {event.get('toolName')} {json.dumps(event.get('args'))[:300]}"
+          f"pi: {tool_name} {json.dumps(args)[:300]}"
       )
     elif kind in ("auto_retry_start", "compaction_start"):
       await self.session.log(f"pi: {kind} {json.dumps(event)[:300]}")
@@ -280,7 +375,7 @@ async def solve(session: taskbridge.Session) -> str:
           "--model",
           model,
           "--thinking",
-          THINKING,
+          thinking_level(model),
           "--append-system-prompt",
           NOTE.format(workdir=session.workdir),
       ]
@@ -300,4 +395,4 @@ async def solve(session: taskbridge.Session) -> str:
         f"pi exited with {done.code} before the model answered:"
         f" {done.stderr[-2000:]}"
     )
-  return session.final_message or "(pi stopped without a final message)"
+  return session.final_message or run.summary()
